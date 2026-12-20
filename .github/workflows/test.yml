@@ -34,7 +34,8 @@ jobs:
         run: |
           rm -rf community/packages/gush
           mkdir -p community/packages/gush
-          cp -R . community/packages/gush/
-          rm -rf community/packages/gush/.git community/packages/gush/.github
+          # tracked files only: a plain cp -R would copy the community/
+          # checkout into itself and GNU cp refuses that
+          git archive HEAD | tar -x -C community/packages/gush
           cd community
           bun scripts/check.mjs gush
