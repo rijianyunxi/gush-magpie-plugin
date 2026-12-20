@@ -1,6 +1,6 @@
 {
   "name": "opencode-gush-auth",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Gush Studio (api.gush.cc) for OpenCode and magpie: a browser device-code sign-in that fetches the desktop subscription (gapp_…, subscription/balance billing), or an sk- API key for pay-as-you-go; live per-account models, wallet balance and the subscription's daily/weekly/monthly windows on the card",
   "type": "module",
   "main": "./opencode.mjs",
@@ -12,6 +12,7 @@
     "opencode.mjs",
     "opencode2.mjs",
     "index.test.mjs",
+    "usage.test.mjs",
     "README.md",
     "LICENSE"
   ],

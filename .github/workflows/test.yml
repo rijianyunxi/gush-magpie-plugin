@@ -1,0 +1,40 @@
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: syntax + unit tests (the Gush answers are stubbed)
+        run: |
+          node --check index.mjs
+          node --check opencode.mjs
+          node --check opencode2.mjs
+          node --test
+
+  community-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: magpie-community/plugins
+          ref: main
+          path: community
+          fetch-depth: 1
+      - uses: oven-sh/setup-bun@v2
+      - name: the community's own check, run on this package
+        run: |
+          rm -rf community/packages/gush
+          mkdir -p community/packages/gush
+          cp -R . community/packages/gush/
+          rm -rf community/packages/gush/.git community/packages/gush/.github
+          cd community
+          bun scripts/check.mjs gush

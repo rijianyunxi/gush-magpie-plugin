@@ -1,5 +1,7 @@
 # gush
 
+[![test](https://github.com/rijianyunxi/gush-magpie-plugin/actions/workflows/test.yml/badge.svg)](https://github.com/rijianyunxi/gush-magpie-plugin/actions/workflows/test.yml)
+
 Gush Studio ([api.gush.cc](https://api.gush.cc)) in [OpenCode](https://opencode.ai)
 and [magpie](https://usemagpie.ai). Gush serves an OpenAI-compatible inference
 API at `https://api.gush.cc/v1` (chat completions; the same gateway also speaks
@@ -58,9 +60,16 @@ makes — and adds the subscription's **daily / weekly / monthly windows**
 The card carries the plugin's own buttons (where the magpie running it shows
 card actions):
 
-- **切回订阅计费 / 切换为余额计费**（`gapp_…` accounts only）— flips the
-  account between the subscription's windows and the wallet, effective from
-  the next request; the card re-reads afterwards.
+- **切换为余额计费 / 切回订阅计费**（`gapp_…` accounts only）— the portal's
+  own switch, `PUT /api/v1/cli/billing`: switching to the wallet when the
+  subscription is selected, back to the selected subscription when the wallet
+  is. Effective from the next request; the saved sign-in's billing mode and
+  both caches follow the server's answer, and the card re-reads afterwards.
+- **使用重置卡（剩 N 张）**（`gapp_…` accounts, when the account has one）—
+  spends the portal's 重置卡 on the selected subscription: the same two-step
+  `prepare` → `confirm` the Studio runs (a confirmation that failed after the
+  card was committed is repaired by repeating it). Resets the plan's **today
+  and this week** used quota; the monthly window stays.
 - **密钥页** — opens the portal's Keys page.
 - **充值 / 订阅** — opens the portal's Plans & Quotas page.
 
@@ -97,10 +106,15 @@ In OpenCode, add the same package under `plugin` and sign in with
 ## Development
 
 ```sh
-node --test                       # the pure helpers (token shapes, money, window shares)
+node --test                       # 16 tests: the token shapes, the billing → windows
+                                  # mapping, the switch and reset-card flows (Gush stubbed)
 # in the community repo's layout (packages/gush):
 bun scripts/check.mjs gush        # loads the package as magpie does; checks the hooks' shape
 ```
+
+CI runs both on every push (`.github/workflows/test.yml`): unit tests on Node
+22, and the community's `check.mjs` on Bun against a fresh
+magpie-community/plugins checkout.
 
 ## Publishing
 

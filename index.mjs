@@ -10,17 +10,18 @@
 //     POST /api/v1/cli/device/poll) that ends in a gapp_<64 hex> desktop
 //     token. Those accounts bill against the subscription's windows, and the
 //     plugin sends X-Gush-Billing-Mode: subscription on every request (the
-//     gateway reads it; switch an account to wallet billing from its usage
-//     card, or set metadata.billing to "balance" on the saved sign-in).
+//     gateway reads it; switch an account between subscription and wallet
+//     billing from its usage card — the switch is the portal's own
+//     PUT /api/v1/cli/billing, so both ends agree).
 //   - an sk-… API key from the Gush portal's Keys page, billed by the key's
 //     own binding (its routing group / pay-as-you-go), no billing header.
 //
 // The usage card reads GET /v1/usage (wallet balance + today's counters, both
 // token kinds answer) and, for a desktop token, GET /api/v1/cli/billing (the
 // subscription's daily/weekly/monthly windows and its consumption groups —
-// the "Gush managed routing" groups the portal shows). The card's buttons
-// open the portal's pages and flip an account between subscription and
-// wallet billing; nothing else here writes.
+// the "Gush managed routing" groups the portal shows). The card's buttons do
+// what the portal's pages do: switch billing server-side, spend a reset card
+// on the subscription's daily/weekly quota, open the keys and plans pages.
 
 import os from "node:os"
 import { readFileSync } from "node:fs"
@@ -58,7 +59,7 @@ const EFFORTS = ["low", "high", "max"]
 const isDesktop = (key) => /^gapp_[0-9a-f]{64}$/.test(key ?? "")
 const isApiKey = (key) => /^sk-[A-Za-z0-9_-]{8,}$/.test(key ?? "")
 
-// An optional mirror gateway (magpie plugin options opencode-gush-auth
+// An optional mirror gateway (magpie plugin options gush-magpie-plugin
 // '{"apiBase":"https://mirror.example"}'): an https origin, no path.
 const normalizeBase = (value) => {
   if (typeof value !== "string") return ""
@@ -134,23 +135,94 @@ async function gushJSON(url, key, { method = "GET", body, signal } = {}) {
   return parsed
 }
 
+// The /api/v1/cli/* endpoints answer an envelope: code 0 carries data,
+// anything else is the failure the portal would have shown.
+const cliData = (parsed) => {
+  if (parsed && typeof parsed === "object" && parsed.code === 0) return parsed.data ?? {}
+  const error = new Error(messageOf(parsed) || "Gush 接口请求未成功")
+  error.body = parsed
+  throw error
+}
+
+// The subscription the account's billing read points at.
+const selectedOf = (billingData) => {
+  const subs = Array.isArray(billingData?.subscriptions) ? billingData.subscriptions : []
+  return subs.find((s) => s?.id === billingData?.selected_subscription_id) ?? subs[0] ?? null
+}
+
+// The plan's quota windows: daily / weekly / monthly plus each consumption
+// group's daily window ("Gush managed routing" groups).
+function windowsOfSubscription(selected) {
+  const windows = []
+  if (!selected) return windows
+  for (const [field, label] of [
+    ["daily", "今日"],
+    ["weekly", "本周"],
+    ["monthly", "本月"],
+  ]) {
+    const q = selected[field]
+    const limit = num(q?.limit)
+    if (!limit) continue
+    windows.push({
+      name: `${selected.name ?? "订阅"} · ${label}`,
+      used: share(q.used, limit) ?? undefined,
+      amount: num(q.used) ?? undefined,
+      limit,
+      unit: "USD",
+      resetsAt: typeof q.resets_at === "string" && q.resets_at ? q.resets_at : undefined,
+    })
+  }
+  for (const group of (Array.isArray(selected.groups) ? selected.groups : []).slice(0, 8)) {
+    const q = group?.daily
+    const limit = num(q?.limit)
+    if (!limit || !group?.name) continue
+    windows.push({
+      name: `分组 ${group.name} · 今日`,
+      used: share(q.used, limit) ?? undefined,
+      amount: num(q.used) ?? undefined,
+      limit,
+      unit: "USD",
+      resetsAt: typeof q.resets_at === "string" && q.resets_at ? q.resets_at : undefined,
+    })
+  }
+  return windows
+}
+
+// The wallet balance and today's counters, as magpie windows.
+function windowsOfUsage(usage) {
+  const windows = []
+  const remaining = num(usage?.remaining ?? usage?.balance)
+  if (remaining !== null) {
+    windows.push({ name: "钱包余额", balance: remaining, balanceText: money(remaining) })
+  }
+  const t = usage?.usage?.today
+  if (t) {
+    const tokens = (num(t.input_tokens) ?? 0) + (num(t.output_tokens) ?? 0)
+    windows.push({
+      name: "今日用量",
+      display: `${Math.round(tokens).toLocaleString("en-US")} tokens · ${money(t.actual_cost ?? t.cost)} · ${Math.round(num(t.requests) ?? 0)} 次`,
+      aside: true,
+    })
+  }
+  return windows
+}
+
 // ---- device-code sign-in (the desktop app's own flow) -----------------------
 
 async function deviceSignIn({ api, deviceName } = {}) {
   const host = (deviceName || (() => {
     try { return os.hostname().slice(0, 100) } catch { return "magpie" }
   })()).slice(0, 100)
-  const start = await gushJSON(`${api}/api/v1/cli/device/start`, undefined, {
+  const start = cliData(await gushJSON(`${api}/api/v1/cli/device/start`, undefined, {
     method: "POST",
     body: { device_name: host, client_type: "desktop" },
-  })
-  const d = start?.data ?? {}
-  const deviceCode = typeof d.device_code === "string" ? d.device_code : ""
-  const userCode = typeof d.user_code === "string" ? d.user_code : ""
+  }))
+  const deviceCode = typeof start.device_code === "string" ? start.device_code : ""
+  const userCode = typeof start.user_code === "string" ? start.user_code : ""
   if (!/^[a-f0-9]{64}$/.test(deviceCode) || !/^[A-F0-9]{12}$/.test(userCode)) {
     throw new Error("Gush 设备授权接口返回了意外格式，请稍后重试")
   }
-  const intervalMs = Math.max(2_000, Math.min(15_000, (num(d.interval) ?? 5) * 1000))
+  const intervalMs = Math.max(2_000, Math.min(15_000, (num(start.interval) ?? 5) * 1000))
   return {
     url: `${api}/cli/authorize?code=${userCode}`,
     instructions: `在打开的页面登录 Gush，确认授权码 ${userCode}；确认后本插件自动完成登录（10 分钟内有效）。`,
@@ -166,19 +238,18 @@ async function deviceSignIn({ api, deviceName } = {}) {
         }
         let poll
         try {
-          poll = await gushJSON(`${api}/api/v1/cli/device/poll`, undefined, {
+          poll = cliData(await gushJSON(`${api}/api/v1/cli/device/poll`, undefined, {
             method: "POST",
             body: { device_code: deviceCode },
             signal,
-          })
+          }))
         } catch (error) {
           if (signal?.aborted) return { type: "failed", error: "登录已取消" }
           if (error?.status === 400) return { type: "failed", error: `Gush 设备授权已失效（${messageOf(error.body) || "expired"}），请重新登录` }
           continue // a network hiccup is not the end of the flow: keep polling
         }
-        const p = poll?.data ?? {}
-        if (p.status === "authorized" && isDesktop(p.access_token)) {
-          const token = p.access_token
+        if (poll.status === "authorized" && isDesktop(poll.access_token)) {
+          const token = poll.access_token
           return {
             type: "success",
             key: token,
@@ -186,12 +257,66 @@ async function deviceSignIn({ api, deviceName } = {}) {
             metadata: { kind: "desktop", billing: "subscription" },
           }
         }
-        if (p.status && p.status !== "pending") {
-          return { type: "failed", error: `Gush 授权未完成（${p.status}），请重新登录` }
+        if (poll.status && poll.status !== "pending") {
+          return { type: "failed", error: `Gush 授权未完成（${poll.status}），请重新登录` }
         }
       }
       return { type: "failed", error: "Gush 授权已超时（10 分钟），请重新登录" }
     },
+  }
+}
+
+// ---- reset cards (the portal's 重置卡, two-step spend) -----------------------
+
+async function resetCardsOf(api, key) {
+  const d = cliData(await gushJSON(`${api}/api/v1/cli/reset-cards`, key))
+  if (d?.enabled !== true) return { usable: 0, subscriptions: [] }
+  const now = Date.now()
+  const usable = (Array.isArray(d.cards) ? d.cards : [])
+    .filter((card) => typeof card?.expires_at === "string" && Date.parse(card.expires_at) > now)
+    .length
+  return { usable, subscriptions: Array.isArray(d.subscriptions) ? d.subscriptions : [] }
+}
+
+// The portal's failure words for a reset-card spend: a 403 is a card that's
+// gone, a 400 a stale plan or confirmation.
+const resetFailureOf = (error) => {
+  if (error?.status === 403) return new Error("没有有效重置卡，可能已使用或到期")
+  if (error?.status === 400) return new Error("所选套餐已失效或确认已过期，请刷新后重试")
+  return error instanceof Error ? error : new Error(String(error))
+}
+
+// Spends one card on the subscription. The server issues a one-time
+// confirmation first; a confirmation that failed after the card was committed
+// is repaired by repeating it, so transient errors retry the same token —
+// the same repair the Studio's own reset-card flow runs.
+async function spendResetCard(api, key, subscriptionId) {
+  if (!Number.isSafeInteger(subscriptionId) || subscriptionId <= 0) throw new Error("请选择有效订阅套餐")
+  let confirmation
+  try {
+    const prepared = cliData(await gushJSON(`${api}/api/v1/cli/reset-cards/prepare`, key, {
+      method: "POST",
+      body: { subscription_id: subscriptionId },
+    }))
+    confirmation = prepared?.confirmation_token
+    if (typeof confirmation !== "string" || !/^[a-f0-9]{64}$/.test(confirmation)) {
+      throw new Error("重置确认数据无效，请刷新后重试")
+    }
+  } catch (error) {
+    throw resetFailureOf(error)
+  }
+  for (let attempt = 0; ; attempt++) {
+    try {
+      cliData(await gushJSON(`${api}/api/v1/cli/reset-cards/confirm`, key, {
+        method: "POST",
+        body: { confirmation_token: confirmation },
+      }))
+      return
+    } catch (error) {
+      const transient = error?.status === 408 || error?.status === 429 || (error?.status ?? 0) >= 500
+      if (!transient || attempt >= 2) throw resetFailureOf(error)
+      await sleep(800 * (attempt + 1))
+    }
   }
 }
 
@@ -272,6 +397,8 @@ export async function GushPlugin({ client, magpie } = {}, options = {}) {
       const windows = []
       let plan
       let failed = ""
+      let serverMode
+      let selected
       const expired = (why) => {
         const value = { plan, error: why, windows: [] }
         usageCache.set(scope, { at: Date.now(), value })
@@ -282,44 +409,12 @@ export async function GushPlugin({ client, magpie } = {}, options = {}) {
         // The billing read is authoritative for a desktop token: it drives the
         // subscription windows and marks a dead sign-in.
         try {
-          const b = await gushJSON(`${apiBase}/api/v1/cli/billing`, key)
-          const data = b?.data ?? {}
-          const subs = Array.isArray(data.subscriptions) ? data.subscriptions : []
-          const selected = subs.find((s) => s?.id === data.selected_subscription_id) ?? subs[0]
+          const data = cliData(await gushJSON(`${apiBase}/api/v1/cli/billing`, key))
+          serverMode = data?.mode === "balance" ? "balance" : "subscription"
+          selected = selectedOf(data)
           if (selected) {
             plan = typeof selected.name === "string" && selected.name.trim() ? selected.name.trim() : plan
-            for (const [field, label] of [
-              ["daily", "今日"],
-              ["weekly", "本周"],
-              ["monthly", "本月"],
-            ]) {
-              const q = selected[field]
-              const limit = num(q?.limit)
-              if (!limit) continue
-              windows.push({
-                name: `${selected.name ?? "订阅"} · ${label}`,
-                used: share(q.used, limit) ?? undefined,
-                amount: num(q.used) ?? undefined,
-                limit,
-                unit: "USD",
-                resetsAt: typeof q.resets_at === "string" && q.resets_at ? q.resets_at : undefined,
-              })
-            }
-            // "Gush managed routing" groups: the per-group quotas the portal
-            // shows beside the plan. Routing reads them like any window.
-            for (const group of (Array.isArray(selected.groups) ? selected.groups : []).slice(0, 8)) {
-              const q = group?.daily
-              const limit = num(q?.limit)
-              if (!limit || !group?.name) continue
-              windows.push({
-                name: `分组 ${group.name} · 今日`,
-                used: share(q.used, limit) ?? undefined,
-                amount: num(q.used) ?? undefined,
-                limit,
-                unit: "USD",
-                resetsAt: typeof q.resets_at === "string" && q.resets_at ? q.resets_at : undefined,
-              })
-            }
+            windows.push(...windowsOfSubscription(selected))
           }
         } catch (error) {
           if (error?.status === 401) return expired("Gush 桌面登录态已失效：请重新做一次网页授权")
@@ -330,19 +425,7 @@ export async function GushPlugin({ client, magpie } = {}, options = {}) {
         // the billing windows above.
         try {
           const u = await gushJSON(`${v1}/usage`, key)
-          const remaining = num(u?.remaining ?? u?.balance)
-          if (remaining !== null) {
-            windows.push({ name: "钱包余额", balance: remaining, balanceText: money(remaining) })
-          }
-          const t = u?.usage?.today
-          if (t) {
-            const tokens = (num(t.input_tokens) ?? 0) + (num(t.output_tokens) ?? 0)
-            windows.push({
-              name: "今日用量",
-              display: `${Math.round(tokens).toLocaleString("en-US")} tokens · ${money(t.actual_cost ?? t.cost)} · ${Math.round(num(t.requests) ?? 0)} 次`,
-              aside: true,
-            })
-          }
+          windows.push(...windowsOfUsage(u))
           if (!plan && typeof u?.planName === "string" && u.planName.trim()) plan = u.planName.trim()
         } catch {}
       } else {
@@ -350,19 +433,9 @@ export async function GushPlugin({ client, magpie } = {}, options = {}) {
         // dead sign-in.
         try {
           const u = await gushJSON(`${v1}/usage`, key)
-          const remaining = num(u?.remaining ?? u?.balance)
-          if (remaining !== null) {
-            windows.push({ name: "钱包余额（按量）", balance: remaining, balanceText: money(remaining) })
-          }
-          const t = u?.usage?.today
-          if (t) {
-            const tokens = (num(t.input_tokens) ?? 0) + (num(t.output_tokens) ?? 0)
-            windows.push({
-              name: "今日用量",
-              display: `${Math.round(tokens).toLocaleString("en-US")} tokens · ${money(t.actual_cost ?? t.cost)} · ${Math.round(num(t.requests) ?? 0)} 次`,
-              aside: true,
-            })
-          }
+          windows.push(...windowsOfUsage(u).map((w) =>
+            w.name === "钱包余额" ? { ...w, name: "钱包余额（按量）" } : w,
+          ))
           if (typeof u?.planName === "string" && u.planName.trim()) plan = u.planName.trim()
         } catch (error) {
           if (error?.status === 401) return expired("Gush API Key 已失效或被删除：请到密钥页重新获取")
@@ -370,19 +443,35 @@ export async function GushPlugin({ client, magpie } = {}, options = {}) {
         }
       }
 
+      // The portal's 重置卡, when this account has one left to spend.
+      let resetUsable = 0
+      if (isDesktop(key)) {
+        try {
+          resetUsable = (await resetCardsOf(apiBase, key)).usable
+        } catch {}
+      }
+
       const value = {
         ...(plan ? { plan } : {}),
         windows,
         ...(failed && !windows.length ? { error: failed } : {}),
         // The card's buttons, where this magpie shows them (OpenCode and older
-        // magpies read the rest of the reading and ignore the field).
+        // magpies read the rest of the reading and ignore the field). magpie
+        // keeps the first four.
         ...(magpie?.cardActions
           ? {
               actions: [
+                ...(isDesktop(key) && resetUsable > 0
+                  ? [{
+                      id: "use-reset-card",
+                      label: `使用重置卡（剩 ${resetUsable} 张）`,
+                      confirm: `将重置「${plan ?? "订阅"}」的今日与本周已用额度，月额度不变。`,
+                    }]
+                  : []),
                 ...(isDesktop(key)
                   ? [{
                       id: "switch-billing",
-                      label: savedBilling === "balance" ? "切回订阅计费" : "切换为余额计费",
+                      label: serverMode === "subscription" ? "切换为余额计费" : "切回订阅计费",
                       confirm: "切换后从下一次请求开始按新的方式计费。",
                     }]
                   : []),
@@ -393,27 +482,51 @@ export async function GushPlugin({ client, magpie } = {}, options = {}) {
           : {}),
       }
       usageCache.set(scope, { at: Date.now(), value })
-      log(`Gush: usage — ${windows.length} window(s)`)
+      log(`Gush: usage — ${windows.length} window(s)${resetUsable ? `，重置卡 ${resetUsable} 张` : ""}`)
       return value
     },
     async action(getAuth, provider, { id } = {}) {
+      const saved = await getAuth()
+      const key = saved?.key
+      if (!key) throw new Error("账号未登录")
       if (id === "open-keys") return { url: KEYS_URL }
       if (id === "portal") return { url: PORTAL_SUBSCRIPTIONS }
+      if (id === "use-reset-card") {
+        if (!isDesktop(key)) throw new Error("重置卡只对 gapp_ 桌面登录态的订阅生效")
+        const data = cliData(await gushJSON(`${apiBase}/api/v1/cli/billing`, key))
+        const selected = selectedOf(data)
+        if (!selected?.id) throw new Error("没有可重置的订阅套餐")
+        await spendResetCard(apiBase, key, selected.id)
+        usageCache.clear()
+        return { message: "重置成功：今日与本周已用额度已清零（月额度不变）" }
+      }
       if (id === "switch-billing") {
-        const saved = await getAuth()
-        if (!saved?.key || !isDesktop(saved.key)) {
-          throw new Error("只有 gapp_ 桌面登录态的账号能切换计费方式")
+        if (!isDesktop(key)) throw new Error("只有 gapp_ 桌面登录态的账号能切换计费方式")
+        // The portal's own switch: PUT /api/v1/cli/billing. Switching also
+        // changes the model catalog, so both caches drop.
+        const data = cliData(await gushJSON(`${apiBase}/api/v1/cli/billing`, key))
+        const mode = data?.mode === "balance" ? "balance" : "subscription"
+        let body
+        if (mode === "subscription") {
+          body = { mode: "balance" }
+        } else {
+          const selected = selectedOf(data)
+          if (!selected?.id) throw new Error("没有可切回的订阅套餐，请先在门户购买")
+          body = { mode: "subscription", subscription_id: selected.id }
         }
-        const next = saved?.metadata?.billing === "balance" ? "subscription" : "balance"
+        const fresh = cliData(await gushJSON(`${apiBase}/api/v1/cli/billing`, key, { method: "PUT", body }))
+        const next = fresh?.mode === "balance" ? "balance" : "subscription"
+        // Keep the loader's header in step with the server's answer.
         try {
           await client?.auth?.set?.({
             path: { id: PROVIDER },
             body: { ...saved, metadata: { ...(saved.metadata ?? {}), billing: next } },
           })
         } catch (error) {
-          throw new Error(`没能保存切换结果：${error?.message ?? error}`)
+          throw new Error(`计费方式已切换，但没能更新账号记录：${error?.message ?? error}`)
         }
         usageCache.clear()
+        modelsCache.clear()
         return {
           message: next === "balance"
             ? "已切换为余额（按量）计费，下一次请求生效"
@@ -512,5 +625,10 @@ export const _internal = {
   share,
   variantsOf,
   modalitiesOf,
+  cliData,
+  selectedOf,
+  windowsOfSubscription,
+  windowsOfUsage,
   deviceSignIn,
+  spendResetCard,
 }
