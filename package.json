@@ -1,0 +1,45 @@
+{
+  "name": "opencode-gush-auth",
+  "version": "0.1.0",
+  "description": "Gush Studio (api.gush.cc) for OpenCode and magpie: a browser device-code sign-in that fetches the desktop subscription (gapp_…, subscription/balance billing), or an sk- API key for pay-as-you-go; live per-account models, wallet balance and the subscription's daily/weekly/monthly windows on the card",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": {
+    ".": "./opencode2.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "opencode.mjs",
+    "opencode2.mjs",
+    "index.test.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "gush"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rijianyunxi/gush-magpie-plugin.git"
+  },
+  "bugs": {
+    "url": "https://github.com/rijianyunxi/gush-magpie-plugin/issues"
+  },
+  "homepage": "https://github.com/rijianyunxi/gush-magpie-plugin#readme",
+  "scripts": {
+    "test": "node --test"
+  },
+  "magpie": {
+    "name": "Gush Studio",
+    "icon": "https://api.gush.cc/favicon.ico",
+    "maxConcurrency": 4,
+    "summary": {
+      "zh": "Gush Studio（api.gush.cc）接入 magpie：浏览器设备码登录拿桌面登录态（gapp_…，订阅/余额计费），或粘贴 sk- API Key 按量计费；模型按账号实时拉取，卡片显示钱包余额、今日用量与订阅的日/周/月额度（含消费分组）。",
+      "en": "Gush Studio (api.gush.cc) for magpie: a browser device-code sign-in that fetches the desktop token (gapp_…, subscription or balance billing), or an sk- API key for pay-as-you-go; live per-account models, wallet balance, today's usage and the subscription's daily/weekly/monthly windows (consumption groups included) on the card."
+    }
+  }
+}
